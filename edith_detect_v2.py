@@ -1,8 +1,8 @@
-"""EDITH v2: hands and optional external body pose; not for clinical use.
+"""EDITH v2: hands, general scissors tracking, and optional external body pose.
 
 Run: .venv/bin/python edith_detect_v2.py
-Keys: P = body tracking, S = silhouette, C = coordinate details, Q/Esc = close.
-Optional startup flags: --camera 1, --pose, --segmentation.
+Keys: T = tools, P = body, S = silhouette, C = coordinates, Q/Esc = close.
+Optional startup flags: --camera 1, --tools, --pose, --segmentation.
 Models must already be local. This script never downloads models or saves video.
 """
 
@@ -13,6 +13,8 @@ from time import monotonic, monotonic_ns
 import cv2
 import mediapipe as mp
 import numpy as np
+
+from edith_tools import DEFAULT_CONFIDENCE, ToolTracker
 
 
 ROOT = Path(__file__).resolve().parent
@@ -125,19 +127,26 @@ class BodyTracker:
                 print(f"Could not fully close body detector: {error}", flush=True)
 
 
-def medical_object_predictions(_frame):
-    """Disabled integration point: never infer medical labels from everyday objects.
-
-    Future custom-model connection goes HERE, after training and evaluation on
-    labeled pictures of forceps, surgical scissors, clamps, replica scalpels,
-    stethoscopes, and needle-free training syringes in the intended demo setup.
-    Explicitly load the approved LOCAL model, validate its class names, and
-    return only evaluated detections with boxes and confidence scores. Include
-    pictures without props and confusing objects when evaluating false labels.
-    Until then this returns no predictions. Neither YOLO nor any general
-    everyday-object detector is loaded. Internal anatomy is outside this demo.
-    """
-    return ()
+def draw_tools(picture, guesses):
+    """Draw general object predictions with temporary IDs and recent motion."""
+    height, width = picture.shape[:2]
+    for guess in guesses:
+        x1, y1, x2, y2 = guess.box
+        cv2.rectangle(picture, (x1, y1), (x2, y2), CYAN, 2)
+        identity = f"#{guess.track_id}" if guess.track_id is not None else "pending ID"
+        label = f"{guess.label}? {identity} | score {guess.score:.2f}"
+        # Fit even long instrument names inside the camera picture.
+        label_width = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0][0]
+        label_x = max(0, min(x1, width - label_width - 4))
+        label_y = max(16, y1 - 7)
+        cv2.rectangle(picture, (label_x, label_y - 15),
+                      (min(width - 1, label_x + label_width + 4), min(height - 1, label_y + 4)),
+                      (15, 15, 15), -1)
+        text(picture, label, (label_x + 2, label_y), CYAN)
+        if len(guess.trail) > 1:
+            cv2.polylines(picture, [np.array(guess.trail, dtype=np.int32)],
+                          False, CYAN, 2, cv2.LINE_AA)
+        cv2.circle(picture, guess.center, 4, CYAN, -1)
 
 
 def pixel_point(landmark, width, height, pose=False):
@@ -232,10 +241,13 @@ def coordinate_string(point):
     return str(point) if point is not None else "not visible"
 
 
-def compose_display(picture, hands, joints, body, details, fps):
+def compose_display(picture, hands, joints, body, details, fps, tools, guesses):
     """Keep coordinates beside the original-sized video so labels stay readable."""
     height, width = picture.shape[:2]
-    display = np.full((max(height + 130, 640), width + 360, 3), 22, np.uint8)
+    # Allow room for both hands and all body coordinates when details are open.
+    panel_height = 770 if details and body.detector is not None else 640
+    display = np.full((max(height + 150, panel_height, 140 + 64 * min(len(guesses), 10)),
+                       width + 700, 3), 22, np.uint8)
     display[:height, :width] = picture
     x = width + 12
     text(display, "EDITH v2 | Live pixel coordinates", (x, 24), GREEN)
@@ -267,11 +279,31 @@ def compose_display(picture, hands, joints, body, details, fps):
     else:
         text(display, "Coordinate details hidden (press C).", (x, y))
 
-    text(display, "Q / Esc: close | P: body | S: silhouette | C: details",
+    tool_x = width + 370
+    text(display, "SCISSORS | GENERAL OBJECT DEMO", (tool_x, 24), CYAN, 0.4)
+    text(display, tools.message, (tool_x, 46), YELLOW, 0.4)
+    text(display, "T: toggle tools | IDs are temporary", (tool_x, 68), scale=0.4)
+    text(display, "Scores are not measured accuracy.", (tool_x, 88), YELLOW, 0.4)
+    text(display, "Surgical instrument labels removed.", (tool_x, 108), YELLOW, 0.4)
+    tool_y = 136
+    for guess in guesses[:10]:
+        identity = f"#{guess.track_id}" if guess.track_id is not None else "pending ID"
+        text(display, f"{identity}  {guess.label}?", (tool_x, tool_y), CYAN, 0.4)
+        text(display, f"Score: {guess.score:.2f} | Center: {guess.center}",
+             (tool_x, tool_y + 18), scale=0.4)
+        text(display, f"Box: {guess.box[:2]} - {guess.box[2:]}",
+             (tool_x, tool_y + 36), scale=0.4)
+        tool_y += 64
+    if len(guesses) > 10:
+        text(display, f"+ {len(guesses) - 10} more boxes in video", (tool_x, tool_y), CYAN)
+    elif not guesses and tools.model is not None:
+        text(display, "No tool guesses in this frame.", (tool_x, tool_y), scale=0.4)
+
+    text(display, "Q / Esc: close | T: tools | P: body | S: silhouette | C: details",
          (12, height + 24), GREEN)
     text(display, "Demonstration prototype - not for clinical use.",
          (12, height + 48), YELLOW)
-    text(display, "Medical-object recognition: DISABLED (no trained model).",
+    text(display, "General scissors only; surgical instrument identification is disabled.",
          (12, height + 70), YELLOW)
     text(display, "Pose lines are estimates; no internal anatomy is detected.",
          (12, height + 92))
@@ -284,17 +316,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0, help="Camera number (default: 0)")
     parser.add_argument("--pose", action="store_true", help="Start with body tracking on")
+    parser.add_argument("--tools", action="store_true", help="Start general scissors tracking")
+    parser.add_argument("--tool-confidence", type=float, default=DEFAULT_CONFIDENCE,
+                        help="Minimum model score (default: 0.60; not measured accuracy)")
     parser.add_argument("--segmentation", action="store_true",
                         help="Start with body tracking and silhouette highlighting on")
     args = parser.parse_args()
+    if not 0 < args.tool_confidence <= 1:
+        parser.error("--tool-confidence must be above 0 and at most 1")
     camera = None
     hand_detector = None
     body = BodyTracker()
+    tools = ToolTracker(args.tool_confidence)
     try:
         print("Loading EDITH v2 hands from the existing local model...", flush=True)
         hand_detector = create_hand_detector()
         if args.pose or args.segmentation:
             body.configure(True, args.segmentation)
+        if args.tools:
+            tools.configure(True)
 
         camera = cv2.VideoCapture(args.camera)
         if not camera.isOpened():
@@ -304,8 +344,9 @@ def main():
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-        print("EDITH v2 online. Q/Esc: close; P: body; S: silhouette; C: coordinates.", flush=True)
-        print("Video stays on this computer and is not saved. Medical recognition is disabled.",
+        cv2.resizeWindow(WINDOW_NAME, 1280, 740)
+        print("EDITH v2 online. Q/Esc: close; T: tools; P: body; S: silhouette; C: coordinates.", flush=True)
+        print("Video stays on this computer and is not saved. Tool labels are unverified guesses.",
               flush=True)
         details = True
         last_timestamp = -1
@@ -335,22 +376,23 @@ def main():
                 tint_person(picture, pose_result)
             joints = draw_pose(picture, pose_result)
             hands = draw_hands(picture, hand_result)
-            # Future medical detections would be drawn here after integration.
-            # Currently this deliberately returns nothing, with no model loading.
-            medical_object_predictions(frame)
+            guesses = tools.detect(frame)
+            draw_tools(picture, guesses)
 
             now = monotonic()
             instantaneous_fps = 1.0 / max(now - previous_time, 1e-6)
             fps = instantaneous_fps if fps == 0 else 0.9 * fps + 0.1 * instantaneous_fps
             previous_time = now
             cv2.imshow(WINDOW_NAME,
-                       compose_display(picture, hands, joints, body, details, fps))
+                       compose_display(picture, hands, joints, body, details, fps, tools, guesses))
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q"), 27):
                 break
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            if key in (ord("p"), ord("P")):
+            if key in (ord("t"), ord("T")):
+                tools.configure(tools.model is None)
+            elif key in (ord("p"), ord("P")):
                 body.configure(body.detector is None)
             elif key in (ord("s"), ord("S")):
                 if body.detector is None:
@@ -370,6 +412,7 @@ def main():
         if camera is not None:
             camera.release()
         body.close()
+        tools.close()
         try:
             if hand_detector is not None:
                 hand_detector.close()
